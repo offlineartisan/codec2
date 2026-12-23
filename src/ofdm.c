@@ -745,6 +745,78 @@ static complex float ofdm_complex_dot_product(complex float *left,
   return result;
 }
 
+#if USE_VECTOR_OPS
+static inline float4 load_float4(const float *p) {
+  float4 v = {p[0], p[1], p[2], p[3]};
+  return v;
+}
+
+static inline float4 load_swapped_float4(const float *p) {
+  float4 v = {p[1], p[0], p[3], p[2]};
+  return v;
+}
+
+/* Add one block of two complex products to the sums for one lag. */
+#define DOT_BLOCK(lag)                               \
+  do {                                               \
+    const float *p = leftPtr[lag] + 4 * i;           \
+    accumReal[lag] += load_float4(p) * conj2;        \
+    accumImag[lag] += load_swapped_float4(p) * vec2; \
+  } while (0)
+
+/*
+ * Same as calling ofdm_complex_dot_product(&left[k * stride], right,
+ * numSamples) for k = 0..3.  The four sums advance together, so the CPU does
+ * not sit idle while one sum waits for its previous addition.  Results match
+ * the single lag version: adding b * -d gives the same value as subtracting
+ * b * d, so one sum holds lanes 0 and 2 of accumPos and 1 and 3 of accumNeg.
+ */
+#ifndef __clang__
+/* Keep the stride unknown here.  With a constant stride GCC -O3 reuses loads
+   between lags, unrolls, and runs out of registers. */
+__attribute__((noinline, noclone))
+#endif
+static void
+ofdm_complex_dot_product_x4(complex float *left, int stride,
+                            complex float *right, int numSamples,
+                            complex float result[4]) {
+  const float *leftPtr[4];
+  const float *rightPtr = (const float *)right;
+  float4 accumReal[4] = {{0, 0, 0, 0}};
+  float4 accumImag[4] = {{0, 0, 0, 0}};
+  const float4 negateImag = {1, -1, 1, -1};
+  int numBlocks = numSamples >> 1;
+
+  for (int k = 0; k < 4; k++) leftPtr[k] = (const float *)&left[k * stride];
+
+  for (int i = 0; i < numBlocks; i++) {
+    float4 vec2 = load_float4(rightPtr + 4 * i);
+    float4 conj2 = vec2 * negateImag; /* products give a*c, -b*d */
+    DOT_BLOCK(0);
+    DOT_BLOCK(1);
+    DOT_BLOCK(2);
+    DOT_BLOCK(3);
+  }
+
+  for (int k = 0; k < 4; k++) {
+    /* dot product: (a + bi)(c + di) = (ac - bd) + i(bc + ad) */
+    float resultReal =
+        accumReal[k][0] + accumReal[k][1] + accumReal[k][2] + accumReal[k][3];
+    float resultImag =
+        accumImag[k][0] + accumImag[k][1] + accumImag[k][2] + accumImag[k][3];
+    complex float sum = resultReal + I * resultImag;
+
+    /* the last sample when numSamples is odd */
+    for (int i = numBlocks << 1; i < numSamples; i++) {
+      sum += left[k * stride + i] * right[i];
+    }
+    result[k] = sum;
+  }
+}
+
+#undef DOT_BLOCK
+#endif /* USE_VECTOR_OPS */
+
 /*
  * Correlates the OFDM pilot symbol samples with a window of received
  * samples to determine the most likely timing offset.  Combines two
@@ -1217,13 +1289,23 @@ static float est_timing_and_freq(struct OFDM *ofdm, int *t_est, float *foff_est,
       complex float ph = cmplx(w * i);
       mvec[i] = conjf(known_samples[i] * ph);
     }
-    for (int t = 0; t < Ncorr; t += tstep) {
-      complex float corr = ofdm_complex_dot_product(&rx[t], mvec, Npsam);
+    for (int t = 0; t < Ncorr;) {
+      complex float corr[4];
+      int nlags = 1;
+#if USE_VECTOR_OPS
+      if (t + 3 * tstep < Ncorr) {
+        ofdm_complex_dot_product_x4(&rx[t], tstep, mvec, Npsam, corr);
+        nlags = 4;
+      } else
+#endif
+        corr[0] = ofdm_complex_dot_product(&rx[t], mvec, Npsam);
 
-      if (cabsf(corr) > max_corr) {
-        max_corr = cabsf(corr);
-        *t_est = t;
-        *foff_est = afcoarse;
+      for (int k = 0; k < nlags; k++, t += tstep) {
+        if (cabsf(corr[k]) > max_corr) {
+          max_corr = cabsf(corr[k]);
+          *t_est = t;
+          *foff_est = afcoarse;
+        }
       }
     }
   }

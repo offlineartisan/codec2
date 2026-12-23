@@ -37,6 +37,9 @@ if(HF_DATA)
     add_executable(tofdm_acq tofdm_acq.c ../src/octave.c)
     target_link_libraries(tofdm_acq m codec2)
 
+    add_executable(tofdm_acq_lags tofdm_acq_lags.c)
+    target_link_libraries(tofdm_acq_lags m codec2)
+
     add_executable(tquisk_filter tquisk_filter.c)
     target_link_libraries(tquisk_filter codec2)
 

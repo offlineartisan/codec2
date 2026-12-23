@@ -421,6 +421,9 @@ if(UNITTEST)
                             DISPLAY=\"\" octave-cli")
              set_tests_properties(test_OFDM_modem_octave_datac0_postamble PROPERTIES PASS_REGULAR_EXPRESSION "Pass")
 
+    add_test(NAME test_OFDM_modem_burst_acq_lags
+             COMMAND tofdm_acq_lags)
+
     # Check C port of burst acquisition
     add_test(NAME test_OFDM_modem_burst_acq_port
              COMMAND sh -c "cd ${CMAKE_CURRENT_SOURCE_DIR}/octave;

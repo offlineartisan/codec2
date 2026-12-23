@@ -40,6 +40,9 @@ if(HF_DATA)
     add_executable(tquisk_filter tquisk_filter.c)
     target_link_libraries(tquisk_filter codec2)
 
+    add_executable(tquisk_filter_block tquisk_filter_block.c)
+    target_link_libraries(tquisk_filter_block m codec2)
+
     add_executable(mksine mksine.c)
     target_link_libraries(mksine m)
 

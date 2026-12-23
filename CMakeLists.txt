@@ -353,6 +353,9 @@ if(UNITTEST)
 
     if(HF_DATA)
 
+    add_test(NAME test_quisk_filter_block
+             COMMAND tquisk_filter_block)
+
     # Basic sanity check of Quisk complex band pass filter.  Note complex filtering cosw(wn) gives
     # just the +ve freq exp(jwn) so output power is 0.5 input power
     add_test(NAME test_quisk_filter

@@ -116,6 +116,64 @@ void quisk_cfTune(struct quisk_cfFilter *filter, float freq) {
   }
 }
 
+/* quisk_ccfFilter() works on up to this many samples at a time */
+#define FILTER_BLOCK 64
+
+typedef float float4 __attribute__((vector_size(16)));
+
+static inline float4 load4(const float *p) {
+  float4 v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+/* One output: coefficient k meets the sample k places before the newest, which
+   re[0] and im[0] hold.  Adds from k = 0 up.  The products are stored before
+   they are added: clang then does not fuse them into the sum on targets with
+   FMA, and the results stay those of the complex multiply. */
+static complex float ccf_one(const float *re, const float *im,
+                             const complex float *coefs, int taps) {
+  float accumRe = 0, accumIm = 0;
+
+  for (int k = 0; k < taps; k++) {
+    float cr = crealf(coefs[k]), ci = cimagf(coefs[k]);
+    float rr = re[-k] * cr, ii = im[-k] * ci;
+    float ri = re[-k] * ci, ir = im[-k] * cr;
+    accumRe += rr - ii;
+    accumIm += ri + ir;
+  }
+  return CMPLXF(accumRe, accumIm);
+}
+
+/* Eight outputs, each summed as in ccf_one().  re[0] and im[0] hold the newest
+   sample of the first output. */
+static void ccf_eight(const float *re, const float *im,
+                      const complex float *coefs, int taps,
+                      complex float *out) {
+  float4 reLo = {0, 0, 0, 0}, reHi = {0, 0, 0, 0};
+  float4 imLo = {0, 0, 0, 0}, imHi = {0, 0, 0, 0};
+
+  for (int k = 0; k < taps; k++) {
+    float r = crealf(coefs[k]), i = cimagf(coefs[k]);
+    float4 cr = {r, r, r, r}, ci = {i, i, i, i};
+    float4 xrLo = load4(re - k), xrHi = load4(re - k + 4);
+    float4 xiLo = load4(im - k), xiHi = load4(im - k + 4);
+    float4 rrLo = xrLo * cr, iiLo = xiLo * ci, rrHi = xrHi * cr,
+           iiHi = xiHi * ci;
+    float4 riLo = xrLo * ci, irLo = xiLo * cr, riHi = xrHi * ci,
+           irHi = xiHi * cr;
+    reLo += rrLo - iiLo;
+    reHi += rrHi - iiHi;
+    imLo += riLo + irLo;
+    imHi += riHi + irHi;
+  }
+
+  for (int j = 0; j < 4; j++) {
+    out[j] = CMPLXF(reLo[j], imLo[j]);
+    out[j + 4] = CMPLXF(reHi[j], imHi[j]);
+  }
+}
+
 /*---------------------------------------------------------------------------*\
 
   FUNCTIONS...: quisk_ccfFilter
@@ -132,27 +190,43 @@ this does not usually matter.
 
 void quisk_ccfFilter(complex float *inSamples, complex float *outSamples,
                      int count, struct quisk_cfFilter *filter) {
-  int i, k;
-  complex float *ptSample;
-  complex float *ptCoef;
-  complex float accum;
+  const int history = filter->nTaps - 1;
+  /* the history and one block of input, oldest first, re and im apart */
+  float re[history + FILTER_BLOCK];
+  float im[history + FILTER_BLOCK];
 
-  for (i = 0; i < count; i++) {
-    *filter->ptcSamp = inSamples[i];
-    accum = 0;
-    ptSample = filter->ptcSamp;
-    ptCoef = filter->cpxCoefs;
+  while (count > 0) {
+    const int n = count < FILTER_BLOCK ? count : FILTER_BLOCK;
+    complex float *end = filter->cSamples + filter->nTaps;
+    complex float *ptSample = filter->ptcSamp;
+    int i;
 
-    for (k = 0; k < filter->nTaps; k++, ptCoef++) {
-      accum += *ptSample * *ptCoef;
-
-      if (--ptSample < filter->cSamples)
-        ptSample = filter->cSamples + filter->nTaps - 1;
+    /* the oldest sample we still need follows the next write position */
+    for (i = 0; i < history; i++) {
+      if (++ptSample >= end) ptSample = filter->cSamples;
+      re[i] = crealf(*ptSample);
+      im[i] = cimagf(*ptSample);
     }
 
-    outSamples[i] = accum;
+    /* read all the input first, as it may share memory with the output */
+    for (i = 0; i < n; i++) {
+      re[history + i] = crealf(inSamples[i]);
+      im[history + i] = cimagf(inSamples[i]);
+      *filter->ptcSamp = inSamples[i];
+      if (++filter->ptcSamp >= end) filter->ptcSamp = filter->cSamples;
+    }
 
-    if (++filter->ptcSamp >= filter->cSamples + filter->nTaps)
-      filter->ptcSamp = filter->cSamples;
+    for (i = 0; i + 8 <= n; i += 8) {
+      ccf_eight(&re[history + i], &im[history + i], filter->cpxCoefs,
+                filter->nTaps, &outSamples[i]);
+    }
+    for (; i < n; i++) {
+      outSamples[i] = ccf_one(&re[history + i], &im[history + i],
+                              filter->cpxCoefs, filter->nTaps);
+    }
+
+    inSamples += n;
+    outSamples += n;
+    count -= n;
   }
 }
